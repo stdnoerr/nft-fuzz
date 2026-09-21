@@ -1,0 +1,142 @@
+# nft-fuzz reference lane: the deterministic KASAN kernel.
+# Merged over `defconfig` by kernel/build.sh via scripts/kconfig/merge_config.sh.
+#
+# Three separate builds are required overall, because the sanitizers exclude
+# each other: KASAN (this file), KCSAN (race lane), KMSAN (dump-path infoleaks).
+# This is the KASAN one and it is the lane you live in.
+
+# --- the oracle ------------------------------------------------------------
+CONFIG_NF_TABLES=m
+# ^ built as a MODULE on purpose: /sys/module/nf_tables/sections/{.text,.data}
+#   is how the fault-injection stacktrace filter gets its address range for
+#   free.  Without it you are parsing /proc/kallsyms.
+CONFIG_NF_TABLES_STATE_ORACLE=y
+CONFIG_DEBUG_FS=y
+CONFIG_PROC_KCORE=y
+CONFIG_DEBUG_INFO=y
+CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT=y
+CONFIG_DEBUG_INFO_BTF=n
+
+# --- netfilter surface -----------------------------------------------------
+CONFIG_NETFILTER=y
+CONFIG_NETFILTER_ADVANCED=y
+CONFIG_NF_CONNTRACK=m
+CONFIG_NF_TABLES_INET=y
+CONFIG_NF_TABLES_NETDEV=y
+CONFIG_NF_TABLES_IPV4=y
+CONFIG_NF_TABLES_IPV6=y
+CONFIG_NF_TABLES_BRIDGE=m
+CONFIG_NFT_NUMGEN=m
+CONFIG_NFT_CT=m
+CONFIG_NFT_COUNTER=m
+CONFIG_NFT_CONNLIMIT=m
+CONFIG_NFT_LOG=m
+CONFIG_NFT_LIMIT=m
+CONFIG_NFT_MASQ=m
+CONFIG_NFT_REDIR=m
+CONFIG_NFT_NAT=m
+CONFIG_NFT_TUNNEL=m
+CONFIG_NFT_QUEUE=m
+CONFIG_NFT_QUOTA=m
+CONFIG_NFT_REJECT=m
+CONFIG_NFT_COMPAT=m
+CONFIG_NFT_HASH=m
+CONFIG_NFT_FIB_INET=m
+CONFIG_NFT_XFRM=m
+CONFIG_NFT_SOCKET=m
+CONFIG_NFT_OSF=m
+CONFIG_NFT_TPROXY=m
+CONFIG_NFT_SYNPROXY=m
+CONFIG_NF_FLOW_TABLE=m
+CONFIG_NF_FLOW_TABLE_INET=m
+
+# --- sanitizers ------------------------------------------------------------
+CONFIG_KASAN=y
+CONFIG_KASAN_GENERIC=y
+CONFIG_KASAN_INLINE=y
+CONFIG_KASAN_VMALLOC=y
+CONFIG_KASAN_EXTRA_INFO=y
+CONFIG_UBSAN=y
+CONFIG_UBSAN_BOUNDS=y
+CONFIG_UBSAN_SHIFT=y
+CONFIG_UBSAN_TRAP=y
+CONFIG_KCOV=y
+CONFIG_KCOV_INSTRUMENT_ALL=y
+CONFIG_KCOV_ENABLE_COMPARISONS=y
+
+# --- structural debug ------------------------------------------------------
+CONFIG_DEBUG_KERNEL=y
+CONFIG_DEBUG_LIST=y
+CONFIG_LIST_HARDENED=y
+CONFIG_BUG_ON_DATA_CORRUPTION=y
+CONFIG_DEBUG_OBJECTS=y
+CONFIG_DEBUG_OBJECTS_FREE=y
+CONFIG_DEBUG_OBJECTS_RCU_HEAD=y
+CONFIG_DEBUG_OBJECTS_WORK=y
+CONFIG_DEBUG_OBJECTS_ENABLE_DEFAULT=1
+CONFIG_PROVE_LOCKING=y
+CONFIG_RCU_EXPERT=y
+CONFIG_PROVE_RCU_LIST=y
+CONFIG_DEBUG_ATOMIC_SLEEP=y
+CONFIG_DEBUG_NET=y
+CONFIG_NET_NS_REFCNT_TRACKER=y
+CONFIG_NET_DEV_REFCNT_TRACKER=y
+
+# --- allocator: deterministic and countable --------------------------------
+CONFIG_SLUB_DEBUG=y
+CONFIG_SLAB_FREELIST_RANDOM=n
+CONFIG_SLAB_FREELIST_HARDENED=n
+CONFIG_SHUFFLE_PAGE_ALLOCATOR=n
+CONFIG_RANDOM_KMALLOC_CACHES=n
+CONFIG_KMALLOC_PARTITION_CACHES=n
+# ^ these split every kmalloc bucket 16 ways and destroy the leak oracle.
+
+# --- fault injection (the M5 lane, configured from the start) --------------
+CONFIG_FAULT_INJECTION=y
+CONFIG_FAILSLAB=y
+CONFIG_FAIL_PAGE_ALLOC=y
+CONFIG_FAULT_INJECTION_USERCOPY=y
+CONFIG_FAULT_INJECTION_DEBUG_FS=y
+CONFIG_FAULT_INJECTION_STACKTRACE_FILTER=y
+CONFIG_FRAME_POINTER=y
+CONFIG_KPROBES=y
+CONFIG_FUNCTION_ERROR_INJECTION=y
+CONFIG_FAIL_FUNCTION=y
+
+# --- determinism -----------------------------------------------------------
+CONFIG_RCU_STRICT_GRACE_PERIOD=y
+CONFIG_NO_HZ_IDLE=n
+CONFIG_NO_HZ_FULL=n
+CONFIG_HZ_PERIODIC=y
+CONFIG_HZ_1000=y
+CONFIG_PREEMPT_NONE=y
+CONFIG_RANDOMIZE_BASE=n
+CONFIG_RANDOMIZE_MEMORY=n
+
+# --- kmemleak: present but NOT a primary lane ------------------------------
+# It reports *unreachable* allocations.  A leaked u32 `use` count keeps the
+# object fully reachable, so kmemleak is structurally blind to the primary bug
+# class while being one of the slowest things you can enable.  Occasional
+# sweeps only.
+CONFIG_DEBUG_KMEMLEAK=y
+CONFIG_DEBUG_KMEMLEAK_AUTO_SCAN=n
+CONFIG_DEBUG_KMEMLEAK_MEM_POOL_SIZE=1000000
+CONFIG_DEBUG_KMEMLEAK_DEFAULT_OFF=y
+
+# --- explicitly OFF: these mask bugs rather than finding them --------------
+CONFIG_INIT_ON_ALLOC_DEFAULT_ON=n
+CONFIG_INIT_ON_FREE_DEFAULT_ON=n
+CONFIG_PAGE_POISONING=n
+
+# --- guest plumbing --------------------------------------------------------
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_RD_GZIP=y
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_SERIAL_8250=y
+CONFIG_SERIAL_8250_CONSOLE=y
+CONFIG_VETH=m
+CONFIG_DUMMY=m
+CONFIG_TUN=m
+CONFIG_NET_NS=y
+CONFIG_USER_NS=y

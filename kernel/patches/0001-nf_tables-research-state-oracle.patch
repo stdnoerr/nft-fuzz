@@ -1,0 +1,270 @@
+diff --git a/net/netfilter/Kconfig b/net/netfilter/Kconfig
+index 09874c26f..0d02c7b1e 100644
+--- a/net/netfilter/Kconfig
++++ b/net/netfilter/Kconfig
+@@ -468,6 +468,32 @@ config NF_TABLES
+ 
+ 	  To compile it as a module, choose M here.
+ 
++config NF_TABLES_STATE_ORACLE
++	bool "nf_tables research state oracle (debugfs)"
++	depends on NF_TABLES && DEBUG_FS
++	depends on !KUNIT           # avoid pulling this into test builds by accident
++	help
++	  RESEARCH BUILD ONLY.  DO NOT ENABLE IN PRODUCTION.
++
++	  Exposes /sys/kernel/debug/nf_tables/dump and .../quiesce.
++
++	  `dump' prints the control-plane ownership graph for the caller's
++	  network namespace: per-object handles, `use' counters, genmask,
++	  bound/dead bits, and whether any per-netns transaction list is
++	  non-empty.  None of this is visible through the netlink interface.
++
++	  `quiesce' (write anything) drains the per-netns destroy worker, the
++	  global GC transaction worker, and outstanding RCU callbacks, so that
++	  a subsequent dump reflects settled state rather than work that has
++	  not happened yet.
++
++	  This exists because nft_{table,chain,set,object,flowtable}.use are
++	  plain u32 rather than refcount_t: a leaked count keeps the object
++	  reachable, so no sanitizer can observe it.  Differential testing
++	  needs to read the state directly.
++
++	  If unsure, say N.
++
+ if NF_TABLES
+ config NF_TABLES_INET
+ 	depends on IPV6
+diff --git a/net/netfilter/nf_tables_api.c b/net/netfilter/nf_tables_api.c
+index 31fbd5a28..ec0616b7e 100644
+--- a/net/netfilter/nf_tables_api.c
++++ b/net/netfilter/nf_tables_api.c
+@@ -23,6 +23,11 @@
+ #include <net/netfilter/nf_tables_offload.h>
+ #include <net/net_namespace.h>
+ #include <net/sock.h>
++#ifdef CONFIG_NF_TABLES_STATE_ORACLE
++#include <linux/debugfs.h>
++#include <linux/seq_file.h>
++#include <linux/nsproxy.h>
++#endif
+ 
+ #define NFT_MODULE_AUTOLOAD_LIMIT (MODULE_NAME_LEN - sizeof("nft-expr-255-"))
+ #define NFT_SET_MAX_ANONLEN 16
+@@ -12222,6 +12227,200 @@ static struct pernet_operations nf_tables_net_ops = {
+ 	.size		= sizeof(struct nftables_pernet),
+ };
+ 
++#ifdef CONFIG_NF_TABLES_STATE_ORACLE
++/*
++ * Research-only state oracle.  Exposes the control-plane ownership graph that
++ * no existing interface shows: per-object `use' counters, genmask, bound/dead
++ * bits, and whether any per-netns transaction list is non-empty at rest.
++ *
++ * Rationale: nft_{table,chain,set,object,flowtable}.use are plain u32, not
++ * refcount_t.  A leaked count keeps the object reachable, so kmemleak cannot
++ * see it; nothing is freed, so KASAN cannot see it; there is no saturation
++ * check.  A differential oracle must therefore read state, not wait for a
++ * crash.
++ *
++ * Both files act on the *caller's* network namespace, captured at open().
++ *
++ * NOT FOR UPSTREAM.  This deliberately exports internal state.
++ */
++
++static struct dentry *nft_oracle_dir;
++
++static int nft_oracle_dump_show(struct seq_file *s, void *v)
++{
++	struct net *net = s->private;
++	struct nftables_pernet *nft_net = nft_pernet(net);
++	struct nft_flowtable *flowtable;
++	struct nft_object *obj;
++	struct nft_chain *chain;
++	struct nft_table *table;
++	struct nft_rule *rule;
++	struct nft_set *set;
++
++	mutex_lock(&nft_net->commit_mutex);
++
++	seq_printf(s, "netns inum=%u gencursor=%u base_seq=%u gc_seq=%u validate_state=%u\n",
++		   net->ns.inum, READ_ONCE(net->nft.gencursor),
++		   nft_base_seq(net), READ_ONCE(nft_net->gc_seq),
++		   nft_net->validate_state);
++
++	/* Every one of these must be empty at quiescence.  A non-empty list
++	 * here is a defect on its own, independent of any model prediction.
++	 */
++	seq_printf(s, "pending commit=%u destroy=%u binding=%u set_update=%u module=%u notify=%u\n",
++		   !list_empty(&nft_net->commit_list),
++		   !list_empty(&nft_net->destroy_list),
++		   !list_empty(&nft_net->binding_list),
++		   !list_empty(&nft_net->set_update_list),
++		   !list_empty(&nft_net->module_list),
++		   !list_empty(&nft_net->notify_list));
++
++	list_for_each_entry(table, &nft_net->tables, list) {
++		seq_printf(s, "table handle=%llu name=%s family=%u flags=0x%x genmask=%u use=%u\n",
++			   table->handle, table->name, table->family,
++			   table->flags, table->genmask, table->use);
++
++		list_for_each_entry(chain, &table->chains, list) {
++			seq_printf(s, "  chain handle=%llu name=%s flags=0x%x base=%u bound=%u genmask=%u use=%u\n",
++				   chain->handle, chain->name, chain->flags,
++				   !!nft_is_base_chain(chain), chain->bound,
++				   chain->genmask, chain->use);
++
++			list_for_each_entry(rule, &chain->rules, list)
++				seq_printf(s, "    rule handle=%llu genmask=%u dlen=%u\n",
++					   (unsigned long long)rule->handle,
++					   (unsigned int)rule->genmask,
++					   (unsigned int)rule->dlen);
++		}
++
++		list_for_each_entry(set, &table->sets, list)
++			seq_printf(s, "  set handle=%llu name=%s flags=0x%x anon=%u genmask=%u use=%u refs=%u nelems=%d dead=%u bound=%u timeout=%llu gc_int=%u\n",
++				   set->handle, set->name, set->flags,
++				   !!(set->flags & NFT_SET_ANONYMOUS),
++				   set->genmask, set->use,
++				   refcount_read(&set->refs),
++				   atomic_read(&set->nelems), set->dead,
++				   !list_empty(&set->bindings),
++				   set->timeout, set->gc_int);
++
++		list_for_each_entry(obj, &table->objects, list)
++			seq_printf(s, "  object handle=%llu name=%s type=%u genmask=%u use=%u\n",
++				   obj->handle, obj->key.name,
++				   obj->ops->type->type, obj->genmask, obj->use);
++
++		list_for_each_entry(flowtable, &table->flowtables, list)
++			seq_printf(s, "  flowtable handle=%llu name=%s genmask=%u use=%u\n",
++				   flowtable->handle, flowtable->name,
++				   flowtable->genmask, flowtable->use);
++	}
++
++	mutex_unlock(&nft_net->commit_mutex);
++	return 0;
++}
++
++static int nft_oracle_dump_open(struct inode *inode, struct file *file)
++{
++	struct net *net;
++	int err;
++
++	net = get_net(current->nsproxy->net_ns);
++	err = single_open(file, nft_oracle_dump_show, net);
++	if (err)
++		put_net(net);
++
++	return err;
++}
++
++static int nft_oracle_dump_release(struct inode *inode, struct file *file)
++{
++	struct seq_file *s = file->private_data;
++
++	put_net(s->private);
++	return single_release(inode, file);
++}
++
++static const struct file_operations nft_oracle_dump_fops = {
++	.owner		= THIS_MODULE,
++	.open		= nft_oracle_dump_open,
++	.read		= seq_read,
++	.llseek		= seq_lseek,
++	.release	= nft_oracle_dump_release,
++};
++
++/*
++ * Drain every deferred path so that a subsequent dump reflects settled state.
++ *
++ * There is no sysfs knob that flushes a workqueue, and nf_tables defers a lot:
++ * the per-netns destroy worker (which itself does synchronize_rcu()), the
++ * global GC transaction worker, and call_rcu() callbacks for hooks, chain rule
++ * blobs and GC transactions.  Reading state without this produces differences
++ * that are not defects but work that has not happened yet.
++ *
++ * Flushed twice: the first flush can queue more work.
++ */
++static void nft_oracle_quiesce(struct net *net)
++{
++	struct nftables_pernet *nft_net = nft_pernet(net);
++
++	flush_work(&nft_net->destroy_work);
++	flush_work(&trans_gc_work);
++	rcu_barrier();
++	synchronize_rcu_expedited();
++	flush_work(&nft_net->destroy_work);
++	flush_work(&trans_gc_work);
++	rcu_barrier();
++}
++
++static ssize_t nft_oracle_quiesce_write(struct file *file,
++					const char __user *ubuf,
++					size_t count, loff_t *ppos)
++{
++	nft_oracle_quiesce(file->private_data);
++	return count;
++}
++
++static int nft_oracle_quiesce_open(struct inode *inode, struct file *file)
++{
++	file->private_data = get_net(current->nsproxy->net_ns);
++	return 0;
++}
++
++static int nft_oracle_quiesce_release(struct inode *inode, struct file *file)
++{
++	put_net(file->private_data);
++	return 0;
++}
++
++static const struct file_operations nft_oracle_quiesce_fops = {
++	.owner		= THIS_MODULE,
++	.open		= nft_oracle_quiesce_open,
++	.write		= nft_oracle_quiesce_write,
++	.release	= nft_oracle_quiesce_release,
++	.llseek		= noop_llseek,
++};
++
++static void nft_oracle_init(void)
++{
++	nft_oracle_dir = debugfs_create_dir("nf_tables", NULL);
++
++	debugfs_create_file("dump", 0400, nft_oracle_dir, NULL,
++			    &nft_oracle_dump_fops);
++	debugfs_create_file("quiesce", 0200, nft_oracle_dir, NULL,
++			    &nft_oracle_quiesce_fops);
++
++	pr_warn("nf_tables: STATE ORACLE ENABLED - research build, exports internal state\n");
++}
++
++static void nft_oracle_exit(void)
++{
++	debugfs_remove_recursive(nft_oracle_dir);
++	nft_oracle_dir = NULL;
++}
++#else
++static inline void nft_oracle_init(void) { }
++static inline void nft_oracle_exit(void) { }
++#endif /* CONFIG_NF_TABLES_STATE_ORACLE */
++
+ static int __init nf_tables_module_init(void)
+ {
+ 	int err;
+@@ -12264,6 +12463,7 @@ static int __init nf_tables_module_init(void)
+ 		goto err_nfnl_subsys;
+ 
+ 	nft_chain_route_init();
++	nft_oracle_init();
+ 
+ 	return err;
+ 
+@@ -12284,6 +12484,7 @@ static int __init nf_tables_module_init(void)
+ 
+ static void __exit nf_tables_module_exit(void)
+ {
++	nft_oracle_exit();
+ 	nfnetlink_subsys_unregister(&nf_tables_subsys);
+ 	netlink_unregister_notifier(&nft_nl_notifier);
+ 	nft_offload_exit();
