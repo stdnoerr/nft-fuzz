@@ -70,3 +70,10 @@ only that the trigger was encoded. Scoring happens on `corpus/mutants` and
 The plan this implements merges two independent analyses. The experimental design
 — equal-budget arms, blinded holdouts, the mutant suite, allocation tokens,
 set-valued outcomes — comes substantially from the second one.
+
+## Running a Claude Code session here
+
+`CLAUDE.md` loads automatically and carries the thesis, the two standing rules,
+the build commands and the gotchas. `docs/KICKOFF.md` has a short prompt per
+milestone — paste one as the first message and start a **fresh session per
+milestone**, because context exhaustion is the main way these degrade.

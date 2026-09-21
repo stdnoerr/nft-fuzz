@@ -1,0 +1,29 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(go build:*)",
+      "Bash(go vet:*)",
+      "Bash(go test:*)",
+      "Bash(gofmt:*)",
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)",
+      "Bash(git add:*)",
+      "Bash(git apply --check:*)",
+      "Bash(make -C:*)",
+      "Bash(tail:*)",
+      "Bash(grep:*)",
+      "Bash(rg:*)",
+      "Bash(./hack/mkinitramfs.sh)",
+      "Bash(./hack/run-vm.sh)"
+    ],
+    "ask": [
+      "Bash(git commit:*)",
+      "Bash(git push:*)",
+      "Bash(go get:*)",
+      "Bash(go mod:*)",
+      "Bash(sudo:*)",
+      "Bash(./kernel/build.sh)"
+    ]
+  }
+}
